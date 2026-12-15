@@ -6,10 +6,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
+import torch_npu
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -35,13 +37,16 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
+from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
@@ -428,6 +433,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.pcp_group = get_pcp_group()
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
+        self.pcp_prefill_overlap = get_current_hardware_profile().glm_kda_pcp_prefill_overlap
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.use_pcp_head_sharding = self.pcp_size > 1
         column_linear = ColumnParallelLinear
@@ -621,6 +627,38 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             return output
         return torch.ops.vllm.glm5next_kda_forward(hidden_states, self.prefix)
 
+    def _project_pcp_prefill(self, local: torch.Tensor, restore_idx: torch.Tensor) -> torch.Tensor:
+        """Overlap later PCP gathers with BF16 projection of ready tiles."""
+        local_tokens = local.size(0)
+        tiles = 4 if local_tokens >= 2560 else 2
+        tile_rows = local_tokens // tiles
+        gathered_tile_rows = tile_rows * self.pcp_size
+        total_rows = local_tokens * self.pcp_size
+        weight = self.in_proj_qkvbfg_a.weight.T
+        gathered = local.new_empty((total_rows, local.size(1)))
+        projected = local.new_empty((total_rows, weight.size(1)))
+        gathered_tiles = gathered.split(gathered_tile_rows)
+        exchanges = [
+            all_gather_async(tile, self.pcp_group, output=receive)[1]
+            for receive, tile in zip(gathered_tiles, local.split(tile_rows), strict=True)
+        ]
+        for exchange, receive, output in zip(
+            exchanges, gathered_tiles, projected.split(gathered_tile_rows), strict=True
+        ):
+            exchange.wait()
+            torch.mm(receive, weight, out=output)
+
+        # Convert the rank-major restore map once for the KDA layers that
+        # share it within this eager forward.
+        layouts = get_forward_context().additional_kwargs.setdefault("ascend_glm_kda_pcp_tile_indices", {})
+        key = (restore_idx.data_ptr(), local_tokens, tiles)
+        tile_indices = layouts.get(key)
+        if tile_indices is None:
+            rank, offset = restore_idx // local_tokens, restore_idx % local_tokens
+            tile_indices = ((offset // tile_rows) * self.pcp_size + rank) * tile_rows + offset % tile_rows
+            layouts[key] = tile_indices
+        return projected.index_select(0, tile_indices)
+
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
@@ -629,6 +667,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
         )
         local_num_tokens = hidden_states.size(0)
+        projected = None
         if gather_pcp_tokens:
             assert pcp_context is not None
             assert pcp_context.padded_gather_idx is not None
@@ -636,7 +675,29 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             # request order. Every rank must advance its KDA state, including
             # ranks with no local requests and requests whose owner changes.
             # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+            total_tokens = pcp_context.padded_gather_idx.numel()
+            batch = pcp_context.global_batch
+            projection = self.in_proj_qkvbfg_a
+            if (
+                self.pcp_prefill_overlap
+                and self.pcp_size == self.tp_size == 8
+                and self.projection_tp is None
+                and type(projection.quant_method) in (UnquantizedLinearMethod, AscendUnquantizedLinearMethod)
+                and 12288 <= total_tokens <= 32768
+                and total_tokens == self.pcp_size * local_num_tokens == batch.num_tokens
+                and local_num_tokens % 4 == 0
+                and pcp_context.hidden_restore_idx.numel() == total_tokens
+                and not batch.is_dummy
+                and bool(batch.is_prefilling_np.all())
+                and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+                and projection.weight.shape == (3336, 4096)
+                and projection.weight.dtype == hidden_states.dtype == torch.bfloat16
+                and projection.weight.is_contiguous()
+                and int(torch_npu.get_npu_format(projection.weight)) in (ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ)
+            ):
+                projected = self._project_pcp_prefill(hidden_states.contiguous(), pcp_context.hidden_restore_idx)
+            else:
+                hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -647,9 +708,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            num_tokens = hidden_states.size(0)
-            # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
-            projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+            if projected is None:
+                # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
+                projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+            num_tokens = projected.size(0)
             qkv, beta_raw, f_a, g_a = projected.split(
                 [
                     3 * self.local_projection_size,
