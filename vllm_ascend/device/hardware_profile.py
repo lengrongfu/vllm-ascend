@@ -54,6 +54,9 @@ class HardwareCapability(Enum):
     as broad claims about the underlying silicon.
     """
 
+    # BF16 torch.mm can return FP32 for narrow KPool head projections.
+    KPOOL_BF16_HEAD_PROJECTION = auto()
+
     # Legacy default: replace vLLM's custom-op list with ``["all"]`` during
     # platform configuration. Runtime extension loading is a separate contract.
     AUTO_ENABLE_CUSTOM_OPS = auto()
@@ -556,6 +559,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
                     HardwareCapability.SCATTER_ND_CACHE_STORE,
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
+                    HardwareCapability.KPOOL_BF16_HEAD_PROJECTION,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
                     HardwareCapability.DEEPGEMM_MEGA_MOE,
