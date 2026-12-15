@@ -19,6 +19,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,7 +30,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -111,6 +112,29 @@ class AscendPCPAttentionContext:
             global_block_tables=tuple(global_tables),
             global_block_table_num_blocks=global_counts,
         )
+
+
+@lru_cache(maxsize=128)
+def _uniform_pcp8_decode_layout(
+    requests: int, width: int, rank_capacity: int
+) -> tuple[tuple[tuple[RankSegment, ...], ...], tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
+    """Build a reusable host template for a uniform sharded decode step."""
+    segments: list[list[RankSegment]] = [[] for _ in range(8)]
+    rank_tokens = [0] * 8
+    for req in range(requests):
+        rank = req % 8
+        start = req * width
+        local_start = rank_tokens[rank]
+        rank_tokens[rank] += width
+        segments[rank].append(RankSegment(req, slice(start, start + width), slice(local_start, rank_tokens[rank])))
+    req_ids = np.arange(requests, dtype=np.int64)
+    starts = (req_ids % 8) * rank_capacity + (req_ids // 8) * width
+    restore = (starts[:, None] + np.arange(width, dtype=np.int64)).reshape(-1)
+    gather = np.zeros(8 * rank_capacity, dtype=np.int64)
+    write_mask = np.zeros(gather.shape, dtype=np.bool_)
+    gather[restore] = np.arange(restore.size, dtype=np.int64)
+    write_mask[restore] = True
+    return tuple(tuple(rank) for rank in segments), tuple(rank_tokens), restore, gather, write_mask
 
 
 class AscendPCPManager(PCPManager):
@@ -270,6 +294,45 @@ class AscendPCPManager(PCPManager):
         use the reordered mask, just like the subsequent batch partition.
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
+
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ) -> tuple[list[list[RankSegment]], list[int]]:
+        requests = num_scheduled_tokens.size
+        if (
+            self.pcp_world_size == 8
+            and self.dcp_world_size == 1
+            and self.shard_decode_requests
+            and 0 < requests <= 16
+            and not is_prefilling.any()
+        ):
+            width = int(num_scheduled_tokens[0])
+            min_capacity = ((requests + 7) // 8) * width
+            rank_capacity = min_capacity if padded_num_tokens is None else padded_num_tokens
+            if (
+                0 < width <= 8
+                and min_capacity <= rank_capacity <= 128
+                and bool((num_scheduled_tokens == width).all())
+                and query_start_loc_np.shape == (requests + 1,)
+                and query_start_loc_np[0] == 0
+                and bool((np.diff(query_start_loc_np) == width).all())
+            ):
+                segments, rank_tokens, restore, gather, write_mask = _uniform_pcp8_decode_layout(
+                    requests, width, rank_capacity
+                )
+                self._hidden_restore_idx = async_tensor_h2d(restore, device=self.device)
+                self._padded_gather_idx = async_tensor_h2d(gather, device=self.device)
+                self._gathered_kv_write_mask = async_tensor_h2d(write_mask, device=self.device)
+                return [list(rank) for rank in segments], list(rank_tokens)
+
+        return super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
 
     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
     # vLLM's PCPManager. Remove both overrides once all supported versions include it.
