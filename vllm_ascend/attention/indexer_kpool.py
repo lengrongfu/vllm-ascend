@@ -37,7 +37,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    AttentionBackendFamily,
+    HardwareCapability,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import vllm_version_is
 
@@ -901,6 +905,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 parallel_config.tensor_parallel_size,
             )
         self._init_cann_ops()
+        self._use_bf16_head_projection = get_current_hardware_profile().supports(
+            HardwareCapability.KPOOL_BF16_HEAD_PROJECTION
+        )
         self._head_weight_f32 = None
         self._kg_weight = None
 
@@ -920,6 +927,15 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
     @property
     def num_cache_tensors(self) -> int:
         return 2 if self.enable_sparse_li_c8 or self.kpool_int8 else 1
+
+    def _project_head_weights(self, hidden: torch.Tensor) -> torch.Tensor:
+        assert self._head_weight_f32 is not None
+        if self._use_bf16_head_projection and hidden.dtype == torch.bfloat16 and 0 < hidden.size(0) <= 16:
+            # This ND slice follows in-place reloads of the fused weight.
+            weight = self.wk_weights_proj.weight[self.head_dim :]
+            if weight.dtype == torch.bfloat16:
+                return torch.mm(hidden, weight.T, out_dtype=torch.float32)
+        return F.linear(hidden.float(), self._head_weight_f32)
 
     def process_weights_after_loading(self) -> None:
         """Refill the derived weights without moving their captured addresses."""
@@ -1077,7 +1093,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             if row_shard is not None:
                 row_start, row_stop = row_shard.start, row_shard.stop
             q_values = self.wq_b(q_c[row_start:row_stop])[0].view(row_stop - row_start, self.n_head, self.head_dim)
-            weights = F.linear(hidden[row_start:row_stop].float(), self._head_weight_f32).to(q_values.dtype)
+            weights = self._project_head_weights(hidden[row_start:row_stop]).to(q_values.dtype)
             weights = weights * (self.softmax_scale * self.n_head**-0.5)
 
         indexer_cache, *scale_caches = self._bound_caches(self.k_cache)
