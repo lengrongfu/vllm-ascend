@@ -74,6 +74,7 @@ from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
+from vllm_ascend.ops.triton.smla_index_compaction import compact_smla_indices
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
@@ -193,9 +194,6 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
-        sentinel = torch.iinfo(torch.int32).max
-        sorted_indices = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
-        sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
         if metadata.smla_sinks is None:
             raise RuntimeError("Sparse MLA requires persistent sinks owned by SparseMLAMetadataState.")
         topk_length = metadata.smla_topk_length[: query.shape[0]]
@@ -209,20 +207,40 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
         # draft/target build), which bounds the cache to exactly one forward.
         # Layers whose shapes or quantization differ fall back to per-layer
         # builds through the signature check below.
-        signature = (hif8, query.shape[0], query.shape[1], query.shape[2], sorted_indices.shape[-1])
+        signature = (hif8, query.shape[0], query.shape[1], query.shape[2], indices.shape[-1])
         cached = getattr(metadata, "smla_plan_cache", None)
-        if cached is not None and cached[0] == signature:
+        reuse_plan = cached is not None and cached[0] == signature
+        # The builder refreshes this persistent mask before graph replay.
+        valid = metadata.smla_valid_mask[: query.shape[0]]
+        if not reuse_plan:
+            metadata.smla_topk_length.zero_()
+        if (
+            not hif8
+            and indices.dtype == torch.int32
+            and indices.ndim == 3
+            and indices.shape[1:] == (1, 2051)
+            and indices.size(0) == query.size(0)
+            and 0 < indices.size(0) <= 4096
+            # For large rows-only calls the compaction kernel does not
+            # amortize its reductions once the plan already has the counts.
+            and (not reuse_plan or indices.size(0) <= 128)
+            and indices.stride(-1) == 1
+            and topk_length.shape == valid.shape == indices.shape[:-1]
+            and topk_length.is_contiguous()
+            and valid.is_contiguous()
+        ):
+            sorted_indices = compact_smla_indices(
+                indices, None if reuse_plan else topk_length, None if reuse_plan else valid
+            )
+        else:
+            sentinel = torch.iinfo(torch.int32).max
+            sorted_indices = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
+            sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
+            if not reuse_plan:
+                topk_length.copy_((sorted_indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
+        if reuse_plan:
             plan, cu_seqlens_q = cached[1], cached[2]
         else:
-            # MTP and shared indexers can reuse selections while positions
-            # advance, and target FULL graphs keep the metadata capacity, so
-            # count the actual left-aligned prefix of this forward's selection
-            # here instead of trusting a stale buffer.
-            metadata.smla_topk_length.zero_()
-            # The builder refreshes this persistent mask outside graph capture.
-            # A Python token count used here would freeze at the captured batch size.
-            valid = metadata.smla_valid_mask[: query.shape[0]]
-            topk_length.copy_((sorted_indices >= 0).sum(dim=-1, dtype=torch.int32).masked_fill(~valid, 0))
             cu_seqlens_q = metadata.query_start_loc
             if query.shape[0] != metadata.smla_topk_length.shape[0]:
                 # Eager and piecewise execution trim graph-padding query rows.
